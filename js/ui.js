@@ -376,7 +376,12 @@ export class ConfigPanel {
     this._addSwitchTile(swGrid, 'showWear', '显示折痕', (v) => { this.scene.showWear = v; });
     this._addSwitchTile(swGrid, 'sound', '交互音效', (v) => {
       this.audio.enabled = v;
-      if (v) this.audio.unlock();
+      if (v) {
+        this.audio.unlock();
+        this.audio.playTap(0.55, 0.8);
+      } else {
+        this.audio.stopPeel();
+      }
     });
 
     const cleanBtn = this._el('button', 'sp-btn', '清理残胶');
