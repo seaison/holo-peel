@@ -442,17 +442,50 @@ export function buildHitMaskFromCanvas(frontCanvas) {
   hitCtx.drawImage(frontCanvas, 0, 0, hw, hh);
   const hitRgba = hitCtx.getImageData(0, 0, hw, hh).data;
   const hitAlpha = new Float32Array(hw * hh);
+
+  const solidBin = new Uint8Array(hw * hh);
+  const outsideBin = new Uint8Array(hw * hh);
   let solidCount = 0;
-  for (let i = 0; i < hw * hh; i++) {
-    hitAlpha[i] = hitRgba[i * 4 + 3] / 255;
-    if (hitAlpha[i] > 0.35) solidCount++;
+  let minX = hw, maxX = 0, minY = hh, maxY = 0;
+
+  for (let y = 0; y < hh; y++) {
+    for (let x = 0; x < hw; x++) {
+      const i = y * hw + x;
+      const a = hitRgba[i * 4 + 3] / 255;
+      hitAlpha[i] = a;
+      if (a > 0.28) {
+        solidBin[i] = 1;
+        outsideBin[i] = 0;
+        solidCount++;
+        if (x < minX) minX = x;
+        if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        if (y > maxY) maxY = y;
+      } else {
+        solidBin[i] = 0;
+        outsideBin[i] = 1;
+      }
+    }
   }
 
-  const hitOut = new Uint8Array(hw * hh);
-  for (let i = 0; i < hw * hh; i++) hitOut[i] = hitAlpha[i] > 0.35 ? 0 : 1;
-  const hitEdgeDist = computeEDT(hitOut, hw, hh);
+  // Dual EDT: distance inside silhouette to nearest edge (`edgeDist`) AND
+  // distance outside silhouette to nearest solid pixel (`outDist`) for forgiving edge grabs!
+  const hitEdgeDist = computeEDT(outsideBin, hw, hh);
+  const hitOutDist = computeEDT(solidBin, hw, hh);
 
-  return { w: hw, h: hh, alpha: hitAlpha, edgeDist: hitEdgeDist, solidRatio: solidCount / (hw * hh) };
+  const solidSpanW = maxX >= minX ? (maxX - minX + 1) / hw : 0.6;
+  const solidSpanH = maxY >= minY ? (maxY - minY + 1) / hh : 0.6;
+
+  return {
+    w: hw,
+    h: hh,
+    alpha: hitAlpha,
+    edgeDist: hitEdgeDist,
+    outDist: hitOutDist,
+    solidSpanW,
+    solidSpanH,
+    solidRatio: solidCount / (hw * hh),
+  };
 }
 
 /**

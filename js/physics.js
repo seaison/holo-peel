@@ -276,24 +276,53 @@ export class StickerEntity {
     }
   }
 
-  hitTest(wx, wy) {
+  /**
+   * Accurate dual-EDT silhouette hit-test with optional outer edge forgiveness (`outerTolPx`).
+   * Returns exact signed distance from die-cut contour (`signedDistPx`: >0 inside, <=0 outside),
+   * snapped edge anchor (`edgeAnchor`), clean inward normal, and `inEdgeZone` flag.
+   */
+  hitTest(wx, wy, outerTolPx = 0, isTouch = false) {
     const local = this.worldToLocal(wx, wy);
     const u = local.x / this.w + 0.5;
     const v = local.y / this.h + 0.5;
-    if (u < 0 || u > 1 || v < 0 || v > 1) return null;
+
+    // Allow slightly outside [0,1] if outerTolPx > 0
+    const padU = outerTolPx / Math.max(1, this.w);
+    const padV = outerTolPx / Math.max(1, this.h);
+    if (u < -padU || u > 1 + padU || v < -padV || v > 1 + padV) return null;
 
     const hit = this.texData.hit;
     const gx = clamp(Math.floor(u * hit.w), 0, hit.w - 1);
     const gy = clamp(Math.floor(v * hit.h), 0, hit.h - 1);
     const idx = gy * hit.w + gx;
-    if (hit.alpha[idx] < 0.35) return null;
 
+    const pxPerCell = this.w / hit.w;
+    const inside = hit.alpha[idx] > 0.28;
+    const inDistPx = inside ? hit.edgeDist[idx] * pxPerCell : 0;
+    const outDistPx = inside ? 0 : (hit.outDist ? hit.outDist[idx] * pxPerCell : 999);
+    const signedDistPx = inDistPx - outDistPx;
+
+    if (signedDistPx < -outerTolPx) return null;
+
+    // Compute smooth inward edge normal from interior or exterior EDT gradient
     const x0 = Math.max(0, gx - 1);
     const x1 = Math.min(hit.w - 1, gx + 1);
     const y0 = Math.max(0, gy - 1);
     const y1 = Math.min(hit.h - 1, gy + 1);
-    let nx = hit.edgeDist[gy * hit.w + x1] - hit.edgeDist[gy * hit.w + x0];
-    let ny = hit.edgeDist[y1 * hit.w + gx] - hit.edgeDist[y0 * hit.w + gx];
+
+    let nx, ny;
+    if (inside) {
+      nx = hit.edgeDist[gy * hit.w + x1] - hit.edgeDist[gy * hit.w + x0];
+      ny = hit.edgeDist[y1 * hit.w + gx] - hit.edgeDist[y0 * hit.w + gx];
+    } else if (hit.outDist) {
+      // Negative gradient of outDist points INWARD toward the nearest solid edge
+      nx = -(hit.outDist[gy * hit.w + x1] - hit.outDist[gy * hit.w + x0]);
+      ny = -(hit.outDist[y1 * hit.w + gx] - hit.outDist[y0 * hit.w + gx]);
+    } else {
+      nx = -local.x;
+      ny = -local.y;
+    }
+
     const len = Math.hypot(nx, ny);
     if (len > 0.01) {
       nx /= len;
@@ -304,18 +333,41 @@ export class StickerEntity {
       ny = -local.y / cl;
     }
 
-    const edgeDistPx = (hit.edgeDist[idx] / hit.w) * this.w;
-    return { local, edgeDistPx, inwardDirX: nx, inwardDirY: ny };
+    // Snap slightly-outside edge grabs cleanly onto the nearest point on the die-cut edge
+    const edgeAnchor = inside
+      ? { x: local.x, y: local.y }
+      : { x: local.x + nx * (outDistPx + 1.5), y: local.y + ny * (outDistPx + 1.5) };
+
+    // Edge peel band proportional to the sticker's actual solid width/height (not empty padding)
+    const solidW = this.w * (hit.solidSpanW || 0.65);
+    const solidH = this.h * (hit.solidSpanH || 0.65);
+    const minSolid = Math.min(solidW, solidH);
+    const edgeBandPx = isTouch
+      ? clamp(minSolid * 0.28, 44, 68)
+      : clamp(minSolid * 0.23, 36, 56);
+
+    return {
+      local,
+      edgeAnchor,
+      inside,
+      edgeDistPx: inDistPx,
+      outDistPx,
+      signedDistPx,
+      inEdgeZone: signedDistPx <= edgeBandPx,
+      inwardDirX: nx,
+      inwardDirY: ny,
+    };
   }
 
   computeExtentAlong(dx, dy) {
     const hit = this.texData.hit;
     let minS = Infinity;
     let maxS = -Infinity;
-    for (let y = 0; y < hit.h; y += 2) {
+    for (let y = 0; y < hit.h; y++) {
       const ly = ((y + 0.5) / hit.h - 0.5) * this.h;
-      for (let x = 0; x < hit.w; x += 2) {
-        if (hit.alpha[y * hit.w + x] > 0.35) {
+      const row = y * hit.w;
+      for (let x = 0; x < hit.w; x++) {
+        if (hit.alpha[row + x] > 0.28) {
           const lx = ((x + 0.5) / hit.w - 0.5) * this.w;
           const s = lx * dx + ly * dy;
           if (s < minS) minS = s;
@@ -418,12 +470,26 @@ export class StickerController {
     }
   }
 
-  _hitTopSticker(wx, wy) {
+  /**
+   * Two-pass hit-test:
+   * Pass 1: Strict interior hits (top Z-order wins — never stolen by another sticker's outer halo).
+   * Pass 2: Forgiving outer-edge grab zone (12px mouse / 22px touch), closest edge wins.
+   */
+  _hitTopSticker(wx, wy, isTouch = false) {
     for (let i = this.stickers.length - 1; i >= 0; i--) {
-      const hit = this.stickers[i].hitTest(wx, wy);
+      const hit = this.stickers[i].hitTest(wx, wy, 0, isTouch);
       if (hit) return { sticker: this.stickers[i], hit };
     }
-    return null;
+
+    const outerTol = isTouch ? 22 : 12;
+    let best = null;
+    for (let i = this.stickers.length - 1; i >= 0; i--) {
+      const hit = this.stickers[i].hitTest(wx, wy, outerTol, isTouch);
+      if (hit && (!best || hit.outDistPx < best.hit.outDistPx - 1.5)) {
+        best = { sticker: this.stickers[i], hit };
+      }
+    }
+    return best;
   }
 
   _computePinLimitS(st) {
@@ -679,7 +745,7 @@ export class StickerController {
       this.pointer.down = true;
       this.pointer.inside = true;
 
-      const found = this._hitTopSticker(w.x, w.y);
+      const found = this._hitTopSticker(w.x, w.y, isTouch);
       if (!found) {
         this.active = null;
         this.bubbleTarget = null;
@@ -693,9 +759,9 @@ export class StickerController {
       }
       if (this.onSelectSticker) this.onSelectSticker(st);
 
-      // Priority 1: Bubble push mode ONLY when tapping on/beside a bubble (wider radius on touch)
+      // Zone 1: Tapping directly on/beside a trapped air bubble -> bubble-push mode
       if (st.mode === 'stuck' && st.bubbles.some((b) => !b.escaping)) {
-        const nearBubble = this._findNearbyBubble(st, hit.local, isTouch ? 28 : 20);
+        const nearBubble = this._findNearbyBubble(st, hit.local, isTouch ? 28 : 18);
         if (nearBubble) {
           this.primaryPointerId = e.pointerId;
           try { el.setPointerCapture(e.pointerId); } catch { /* ignore */ }
@@ -708,20 +774,42 @@ export class StickerController {
         }
       }
 
-      // Priority 2: Begin responsive peel anchored directly to the grabbed point
+      // Zone 3: Pressing deep in the center of a stuck sticker (outside the peelable edge ring)
+      // -> plays a tactile pat/press tap; if bubbles exist on this sticker, lets you rub to push them
+      // without jankily starting a peel from an invisible far edge!
+      if (!hit.inEdgeZone) {
+        this.audio.playTap(0.32, st.mat.gloss);
+        haptic(4);
+        if (st.mode === 'stuck' && st.bubbles.some((b) => !b.escaping)) {
+          this.primaryPointerId = e.pointerId;
+          try { el.setPointerCapture(e.pointerId); } catch { /* ignore */ }
+          this.bubbleTarget = st;
+          this.active = null;
+          this.prevBubbleLocal = { ...hit.local };
+          el.style.cursor = 'pointer';
+        } else {
+          this.active = null;
+          this.bubbleTarget = null;
+          this.primaryPointerId = null;
+        }
+        return;
+      }
+
+      // Zone 2: Edge Peel Zone (`-outerTol <= signedDistPx <= edgeBandPx`)
+      // Anchor peel cleanly to the snapped die-cut edge point so ear tips & outer edges never miss!
       this.primaryPointerId = e.pointerId;
       try { el.setPointerCapture(e.pointerId); } catch { /* ignore */ }
       this.active = st;
       this.bubbleTarget = null;
-      this.grabLocal = { ...hit.local };
+      this.grabLocal = { ...hit.edgeAnchor };
       this.grabStartWorld = { ...w };
       this.peelDirLocked = false;
 
-      const toCenterLen = Math.hypot(-hit.local.x, -hit.local.y) || 1;
-      const cx = -hit.local.x / toCenterLen;
-      const cy = -hit.local.y / toCenterLen;
-      let ix = hit.inwardDirX * 0.55 + cx * 0.45;
-      let iy = hit.inwardDirY * 0.55 + cy * 0.45;
+      const toCenterLen = Math.hypot(-hit.edgeAnchor.x, -hit.edgeAnchor.y) || 1;
+      const cx = -hit.edgeAnchor.x / toCenterLen;
+      const cy = -hit.edgeAnchor.y / toCenterLen;
+      let ix = hit.inwardDirX * 0.6 + cx * 0.4;
+      let iy = hit.inwardDirY * 0.6 + cy * 0.4;
       const ilen = Math.hypot(ix, iy) || 1;
       ix /= ilen;
       iy /= ilen;
@@ -736,8 +824,11 @@ export class StickerController {
       const ext = st.computeExtentAlong(st.peelDirX, st.peelDirY);
       st.minS = ext.minS;
       st.maxS = ext.maxS;
-      st.fold = ext.minS + 2;
-      st.targetFold = ext.minS + 2;
+      // Start fold cleanly right at the grabbed contour (zero dead-zone on concave notches)
+      const grabS0 = this.grabLocal.x * ix + this.grabLocal.y * iy;
+      const startFold = clamp(grabS0 - 2, ext.minS + 2, ext.minS + Math.max(18, (ext.maxS - ext.minS) * 0.25));
+      st.fold = startFold;
+      st.targetFold = startFold;
       st.foldVel = 0;
       st.maxFoldReached = st.fold;
       st.isPinned = false;
@@ -801,13 +892,15 @@ export class StickerController {
           this.residue.rub(e.clientX, e.clientY, this.pointer.vx, this.pointer.vy, this._isDarkTheme());
         }
         if (!isTouch) {
-          const hover = this._hitTopSticker(w.x, w.y);
+          const hover = this._hitTopSticker(w.x, w.y, false);
           if (hover) {
             const { sticker: st, hit } = hover;
             if (st.mode === 'stuck' && this._findNearbyBubble(st, hit.local, 16)) {
               el.style.cursor = 'pointer';
-            } else {
+            } else if (hit.inEdgeZone) {
               el.style.cursor = 'grab';
+            } else {
+              el.style.cursor = 'default';
             }
           } else {
             el.style.cursor = 'default';
@@ -923,18 +1016,31 @@ export class StickerController {
     const dragDist = Math.hypot(dragLx, dragLy);
 
     // Smoothly align peel direction with the user's actual drag direction
-    if (dragDist > 4) {
-      const wantDx = dragLx / dragDist;
-      const wantDy = dragLy / dragDist;
+    if (dragDist > 3.5) {
+      let wantDx = dragLx / dragDist;
+      let wantDy = dragLy / dragDist;
+
+      // Ensure pulling slightly outward away from the sticker center gently reflects inward
+      // instead of stalling the peel at zero progress
+      const tcLen = Math.hypot(-this.grabLocal.x, -this.grabLocal.y) || 1;
+      const toCx = -this.grabLocal.x / tcLen;
+      const toCy = -this.grabLocal.y / tcLen;
+      const inwardDot = wantDx * toCx + wantDy * toCy;
+      if (inwardDot < -0.2) {
+        wantDx = wantDx * 0.35 + toCx * 0.65;
+        wantDy = wantDy * 0.35 + toCy * 0.65;
+        const wl = Math.hypot(wantDx, wantDy) || 1;
+        wantDx /= wl;
+        wantDy /= wl;
+      }
+
       const peelFrac = clamp((st.fold - st.minS) / Math.max(1, st.maxS - st.minS), 0, 1);
 
-      if (!this.peelDirLocked && dragDist > 7) {
-        // Snap cleanly to the user's initial pull vector right as the peel starts!
+      if (!this.peelDirLocked && dragDist > 5) {
         st.targetDirX = wantDx;
         st.targetDirY = wantDy;
         this.peelDirLocked = true;
       } else {
-        // Allow fluid steering while peeling (stronger near start, steadier deep into peel)
         const follow = 0.25 + 0.55 * (1 - peelFrac);
         st.targetDirX = st.targetDirX * (1 - follow) + wantDx * follow;
         st.targetDirY = st.targetDirY * (1 - follow) + wantDy * follow;
