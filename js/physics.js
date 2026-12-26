@@ -14,6 +14,18 @@
 
 import { MATERIALS, splitStickerTexturesForTear } from './presets.js';
 
+function isPortraitViewport(w, h) {
+  return w <= 680 || (h > w * 1.15 && w < 860);
+}
+
+function haptic(pattern) {
+  try {
+    if (navigator.vibrate) navigator.vibrate(pattern);
+  } catch {
+    // ignore unsupported environments
+  }
+}
+
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
 }
@@ -77,8 +89,9 @@ export class StickerEntity {
     this.w = this.baseWidth * sceneSize;
     this.h = this.w * this.aspect;
 
-    this.x = spec.at[0] * viewportW;
-    this.y = spec.at[1] * viewportH;
+    const posNorm = isPortraitViewport(viewportW, viewportH) && spec.atMobile ? spec.atMobile : spec.at;
+    this.x = posNorm[0] * viewportW;
+    this.y = posNorm[1] * viewportH;
     this.rot = (spec.rot * Math.PI) / 180;
     this.z = 0;
     this.zVel = 0;
@@ -145,8 +158,9 @@ export class StickerEntity {
     this.holo = { ...this.spec.holo };
     this.w = this.baseWidth * sceneSize;
     this.h = this.w * this.aspect;
-    this.x = this.spec.at[0] * viewportW;
-    this.y = this.spec.at[1] * viewportH;
+    const posNorm = isPortraitViewport(viewportW, viewportH) && this.spec.atMobile ? this.spec.atMobile : this.spec.at;
+    this.x = posNorm[0] * viewportW;
+    this.y = posNorm[1] * viewportH;
     this.rot = (this.spec.rot * Math.PI) / 180;
     this.z = 0;
     this.zVel = 0;
@@ -362,7 +376,27 @@ export class StickerController {
     this.tearCounter = 0;
     this.keys = new Set();
 
+    // Multi-touch twist rotation + mobile gyro / ambient shimmer state
+    this.activePointers = new Map();
+    this.primaryPointerId = null;
+    this.prevTwistAngle = null;
+    this.isTouchDevice = Boolean(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+    this.gyro = { active: false, gx: 0, gy: 0 };
+    this.elapsed = 0;
+
     this._bindEvents();
+    this._bindGyro();
+  }
+
+  _bindGyro() {
+    if (typeof window === 'undefined' || !('DeviceOrientationEvent' in window)) return;
+    window.addEventListener('deviceorientation', (e) => {
+      if (e.gamma == null || e.beta == null) return;
+      this.gyro.active = true;
+      // Map comfortable phone tilt (-35°..+35° gamma, 15°..75° beta) into smooth [-1, 1]
+      this.gyro.gx = clamp(e.gamma / 35, -1, 1);
+      this.gyro.gy = clamp((e.beta - 45) / 35, -1, 1);
+    }, { passive: true });
   }
 
   _toWorld(clientX, clientY) {
@@ -474,14 +508,14 @@ export class StickerController {
    * Subdivides the mouse stroke into <= 5px micro-steps so fast swipes NEVER tunnel past
    * a bubble, smoothly scooping & squeezing it ahead of the cursor and halting dead on stop.
    */
-  _pushBubblesSwept(st, fromLocal, toLocal) {
+  _pushBubblesSwept(st, fromLocal, toLocal, isTouch = false) {
     const totalDx = toLocal.x - fromLocal.x;
     const totalDy = toLocal.y - fromLocal.y;
     const totalDist = Math.hypot(totalDx, totalDy);
     const subSteps = Math.max(1, Math.min(18, Math.ceil(totalDist / 5)));
     const stepDx = totalDx / subSteps;
     const stepDy = totalDy / subSteps;
-    const thumbR = 20;
+    const thumbR = isTouch ? 26 : 20;
 
     let pushedAny = false;
 
@@ -610,6 +644,7 @@ export class StickerController {
 
     this.audio.stopPeel();
     this.audio.playTear();
+    haptic([10, 18, 12]);
 
     if (this.onStickersMutated) this.onStickersMutated(torn);
     return true;
@@ -619,9 +654,24 @@ export class StickerController {
     const el = this.canvas;
 
     el.addEventListener('pointerdown', (e) => {
-      if (e.button !== 0) return;
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
       this.audio.unlock();
+      const isTouch = e.pointerType === 'touch';
+      if (isTouch) this.isTouchDevice = true;
+
       const w = this._toWorld(e.clientX, e.clientY);
+      this.activePointers.set(e.pointerId, { x: w.x, y: w.y, clientX: e.clientX, clientY: e.clientY });
+
+      // Second finger placed while holding a sticker -> enable two-finger twist rotation!
+      if (this.activePointers.size === 2 && this.active && this.active.mode === 'held') {
+        const pts = [...this.activePointers.values()];
+        this.prevTwistAngle = Math.atan2(pts[1].y - pts[0].y, pts[1].x - pts[0].x);
+        return;
+      }
+
+      // Ignore extra fingers if already interacting with a primary finger
+      if (this.primaryPointerId !== null && this.primaryPointerId !== e.pointerId) return;
+
       this.pointer.x = w.x;
       this.pointer.y = w.y;
       this.pointer.clientX = e.clientX;
@@ -633,6 +683,7 @@ export class StickerController {
       if (!found) {
         this.active = null;
         this.bubbleTarget = null;
+        this.primaryPointerId = null;
         return;
       }
 
@@ -642,30 +693,30 @@ export class StickerController {
       }
       if (this.onSelectSticker) this.onSelectSticker(st);
 
-      // Priority 1: Bubble push mode ONLY when clicking actually on/beside a bubble
-      // (never hijacks normal peel grabs elsewhere on the sticker!)
+      // Priority 1: Bubble push mode ONLY when tapping on/beside a bubble (wider radius on touch)
       if (st.mode === 'stuck' && st.bubbles.some((b) => !b.escaping)) {
-        const nearBubble = this._findNearbyBubble(st, hit.local, 20);
+        const nearBubble = this._findNearbyBubble(st, hit.local, isTouch ? 28 : 20);
         if (nearBubble) {
-          el.setPointerCapture(e.pointerId);
+          this.primaryPointerId = e.pointerId;
+          try { el.setPointerCapture(e.pointerId); } catch { /* ignore */ }
           this.bubbleTarget = st;
           this.active = null;
           this.prevBubbleLocal = { ...hit.local };
-          this._pushBubblesSwept(st, hit.local, hit.local);
+          this._pushBubblesSwept(st, hit.local, hit.local, isTouch);
           el.style.cursor = 'pointer';
           return;
         }
       }
 
       // Priority 2: Begin responsive peel anchored directly to the grabbed point
-      el.setPointerCapture(e.pointerId);
+      this.primaryPointerId = e.pointerId;
+      try { el.setPointerCapture(e.pointerId); } catch { /* ignore */ }
       this.active = st;
       this.bubbleTarget = null;
       this.grabLocal = { ...hit.local };
       this.grabStartWorld = { ...w };
       this.peelDirLocked = false;
 
-      // Blend outward-to-center vector with local edge normal for a clean initial peel direction
       const toCenterLen = Math.hypot(-hit.local.x, -hit.local.y) || 1;
       const cx = -hit.local.x / toCenterLen;
       const cy = -hit.local.y / toCenterLen;
@@ -685,7 +736,6 @@ export class StickerController {
       const ext = st.computeExtentAlong(st.peelDirX, st.peelDirY);
       st.minS = ext.minS;
       st.maxS = ext.maxS;
-      // Subtle 3px immediate edge lift on touch so pressing feels alive
       st.fold = ext.minS + 2;
       st.targetFold = ext.minS + 2;
       st.foldVel = 0;
@@ -694,6 +744,7 @@ export class StickerController {
       this.lastResidueFold = st.fold;
 
       this.audio.playTap(0.28, st.mat.gloss);
+      haptic(6);
       el.style.cursor = 'grabbing';
 
       if (!this.hasPeeledOnce) {
@@ -704,6 +755,28 @@ export class StickerController {
 
     window.addEventListener('pointermove', (e) => {
       const w = this._toWorld(e.clientX, e.clientY);
+      const isTouch = e.pointerType === 'touch';
+
+      if (this.activePointers.has(e.pointerId)) {
+        this.activePointers.set(e.pointerId, { x: w.x, y: w.y, clientX: e.clientX, clientY: e.clientY });
+      }
+
+      // Two-finger twist rotation while holding a sticker
+      if (this.activePointers.size >= 2 && this.active && this.active.mode === 'held') {
+        const pts = [...this.activePointers.values()];
+        const angle = Math.atan2(pts[1].y - pts[0].y, pts[1].x - pts[0].x);
+        if (this.prevTwistAngle !== null) {
+          let delta = angle - this.prevTwistAngle;
+          if (delta > Math.PI) delta -= Math.PI * 2;
+          if (delta < -Math.PI) delta += Math.PI * 2;
+          this.active.rot += delta;
+        }
+        this.prevTwistAngle = angle;
+      }
+
+      // Ignore secondary finger moves for primary translation/peel
+      if (this.primaryPointerId !== null && e.pointerId !== this.primaryPointerId) return;
+
       const dx = w.x - this.pointer.x;
       const dy = w.y - this.pointer.y;
       this.pointer.vx = this.pointer.vx * 0.5 + dx * 32;
@@ -717,7 +790,7 @@ export class StickerController {
       if (this.bubbleTarget) {
         const st = this.bubbleTarget;
         const local = st.worldToLocal(w.x, w.y);
-        this._pushBubblesSwept(st, this.prevBubbleLocal, local);
+        this._pushBubblesSwept(st, this.prevBubbleLocal, local, isTouch);
         this.prevBubbleLocal = local;
         el.style.cursor = 'pointer';
         return;
@@ -727,16 +800,18 @@ export class StickerController {
         if (this.pointer.down && this.scene.residue) {
           this.residue.rub(e.clientX, e.clientY, this.pointer.vx, this.pointer.vy, this._isDarkTheme());
         }
-        const hover = this._hitTopSticker(w.x, w.y);
-        if (hover) {
-          const { sticker: st, hit } = hover;
-          if (st.mode === 'stuck' && this._findNearbyBubble(st, hit.local, 16)) {
-            el.style.cursor = 'pointer';
+        if (!isTouch) {
+          const hover = this._hitTopSticker(w.x, w.y);
+          if (hover) {
+            const { sticker: st, hit } = hover;
+            if (st.mode === 'stuck' && this._findNearbyBubble(st, hit.local, 16)) {
+              el.style.cursor = 'pointer';
+            } else {
+              el.style.cursor = 'grab';
+            }
           } else {
-            el.style.cursor = 'grab';
+            el.style.cursor = 'default';
           }
-        } else {
-          el.style.cursor = 'default';
         }
         return;
       }
@@ -749,7 +824,21 @@ export class StickerController {
     });
 
     const onRelease = (e) => {
+      this.activePointers.delete(e.pointerId);
+      if (this.activePointers.size < 2) {
+        this.prevTwistAngle = null;
+      }
+
+      // If a secondary finger lifted while primary still holds the sticker, keep holding!
+      if (this.primaryPointerId !== null && e.pointerId !== this.primaryPointerId) {
+        return;
+      }
+
+      this.primaryPointerId = null;
       this.pointer.down = false;
+      if (e.pointerType === 'touch') {
+        this.pointer.inside = false;
+      }
       this.audio.stopPeel();
 
       if (this.bubbleTarget) {
@@ -970,6 +1059,7 @@ export class StickerController {
       st.adhesive = Math.max(0.25, st.adhesive - this.scene.fatigue);
       this.audio.stopPeel();
       this.audio.playPop(st.materialKey === 'foil' ? 1.18 : 0.96);
+      haptic(12);
     }
   }
 
@@ -1006,6 +1096,7 @@ export class StickerController {
         b.escapeDirX = edge.outDirX;
         b.escapeDirY = edge.outDirY;
         this.audio.playPuff();
+        haptic(6);
         continue;
       }
 
@@ -1060,6 +1151,7 @@ export class StickerController {
 
   step(dt) {
     const clampedDt = Math.min(dt, 0.033);
+    this.elapsed += clampedDt;
     const halfW = window.innerWidth * 0.5 - 32;
     const halfH = window.innerHeight * 0.5 - 32;
 
@@ -1068,18 +1160,38 @@ export class StickerController {
     this.pointer.vx *= ptrDecay;
     this.pointer.vy *= ptrDecay;
 
+    // On touch devices with no hover cursor, gently drift virtual studio light (or follow gyro tilt!)
+    // so Chrome Holo Foil & Glitter Vinyl come alive with subtle shimmering rainbows on phones!
+    if (this.isTouchDevice && !this.pointer.down) {
+      if (this.gyro.active) {
+        this.pointer.x = this.gyro.gx * window.innerWidth * 0.45;
+        this.pointer.y = this.gyro.gy * window.innerHeight * 0.45;
+      } else {
+        this.pointer.x = Math.sin(this.elapsed * 0.65) * window.innerWidth * 0.34;
+        this.pointer.y = Math.cos(this.elapsed * 0.48) * window.innerHeight * 0.24;
+      }
+    }
+
     for (const st of this.stickers) {
       // Smooth virtual pointer light & holographic diffraction glint
-      const dist = this.pointer.inside ? st.distToBounds(this.pointer.x, this.pointer.y) : 999;
-      const targetLight = this.pointer.inside ? 1.0 - smoothstep(25, 330, dist) : 0.0;
+      let targetLight;
+      if (this.pointer.inside || this.pointer.down) {
+        const dist = st.distToBounds(this.pointer.x, this.pointer.y);
+        targetLight = 1.0 - smoothstep(25, 330, dist);
+      } else if (this.isTouchDevice) {
+        targetLight = this.gyro.active ? 0.85 : 0.62;
+      } else {
+        targetLight = 0.0;
+      }
       const lightLerp = 1 - Math.exp(-clampedDt * 11);
       st.lightLevel += (targetLight - st.lightLevel) * lightLerp;
 
       const dx = this.pointer.x - st.x;
       const dy = this.pointer.y - st.y;
+      const gyroGlint = this.gyro.active ? (this.gyro.gx * 1.15 + this.gyro.gy * 0.85) * st.holo.response : 0;
       const ptrGlint = (dx * 0.8 + dy * 0.5) * 0.0044 * st.holo.response * st.lightLevel;
       const tiltGlint = (st.tiltX * 1.7 + st.tiltY * 1.2);
-      st.targetGlint = ptrGlint + tiltGlint;
+      st.targetGlint = ptrGlint + tiltGlint + gyroGlint;
       st.glint += (st.targetGlint - st.glint) * (1 - Math.exp(-clampedDt * 13));
 
       this._stepBubbles(st, clampedDt);

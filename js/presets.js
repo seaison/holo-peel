@@ -106,6 +106,7 @@ export const STICKER_SPECS = [
     chromeArtworkMix: 0.42,
     artWidth: 196,
     at: [-0.19, 0.01],
+    atMobile: [-0.04, -0.215],
     rot: -4.5,
     holo: {
       pattern: 'classic',
@@ -128,6 +129,7 @@ export const STICKER_SPECS = [
     chromeArtworkMix: 0.84,
     artWidth: 192,
     at: [0.15, 0.015],
+    atMobile: [0.05, 0.165],
     rot: 4.0,
     holo: {
       pattern: 'classic',

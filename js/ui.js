@@ -148,9 +148,10 @@ export class ConfigPanel {
   _build() {
     this.root.innerHTML = '';
 
-    // 1. Minimal Draggable Header
+    // 1. Minimal Draggable Header (Desktop) / Swipeable Bottom-Sheet Bar (Mobile)
     const header = this._el('div', 'sp-header');
     header.title = '拖拽移动控制台 · 双击回到右上角';
+    header.appendChild(this._el('span', 'sp-sheet-handle'));
 
     const titleGroup = this._el('div', 'sp-title-group');
     titleGroup.innerHTML = `
@@ -162,6 +163,26 @@ export class ConfigPanel {
       <span class="sp-title">控制台</span>
     `;
 
+    // Live active sticker pill visible inside mobile bottom-sheet dock
+    const headerPill = this._el('span', 'sp-header-pill');
+    this.headerPillDot = this._el('span', 'swatch-dot');
+    this.headerPillName = this._el('span', '', '');
+    headerPill.appendChild(this.headerPillDot);
+    headerPill.appendChild(this.headerPillName);
+    titleGroup.appendChild(headerPill);
+
+    const headerActions = this._el('div', 'sp-header-actions');
+
+    // Quick bubble button directly accessible on the collapsed mobile dock bar
+    const mobileBubbleBtn = this._el('button', 'sp-mobile-bubble-btn', '+ 气泡');
+    mobileBubbleBtn.type = 'button';
+    mobileBubbleBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (this.selected && this.selected.mode === 'stuck') {
+        this.selected.spawnBubbles(2);
+      }
+    });
+
     const collapseBtn = this._el('button', 'sp-icon-btn');
     collapseBtn.type = 'button';
     collapseBtn.title = '折叠 / 展开控制台';
@@ -172,8 +193,10 @@ export class ConfigPanel {
       this.root.classList.toggle('is-collapsed');
     });
 
+    headerActions.appendChild(mobileBubbleBtn);
+    headerActions.appendChild(collapseBtn);
     header.appendChild(titleGroup);
-    header.appendChild(collapseBtn);
+    header.appendChild(headerActions);
     this.titlebar = header;
 
     // 2. Body
@@ -421,6 +444,11 @@ export class ConfigPanel {
       }
     });
 
+    if (this.headerPillName) this.headerPillName.textContent = st.name;
+    if (this.headerPillDot) {
+      this.headerPillDot.className = `swatch-dot ${FINISH_SWATCH_CLASS[st.finishKey] || ''}`;
+    }
+
     for (const [k, btn] of this.materialBtns) btn.classList.toggle('is-active', k === st.materialKey);
     for (const [k, btn] of this.finishBtns) btn.classList.toggle('is-active', k === st.finishKey);
     const pat = st.holo.pattern || 'classic';
@@ -470,19 +498,23 @@ export class ConfigPanel {
     let startY = 0;
     let baseX = 0;
     let baseY = 0;
+    let swipeStartY = 0;
+    let isMobileSheet = false;
 
     this.titlebar.addEventListener('pointerdown', (e) => {
       if (e.target.closest('button')) return;
-      dragging = true;
+      isMobileSheet = window.innerWidth <= 640;
       startX = e.clientX;
       startY = e.clientY;
+      swipeStartY = e.clientY;
+      dragging = true;
       baseX = this.dragPos.x;
       baseY = this.dragPos.y;
-      this.titlebar.setPointerCapture(e.pointerId);
+      try { this.titlebar.setPointerCapture(e.pointerId); } catch { /* ignore */ }
     });
 
     this.titlebar.addEventListener('pointermove', (e) => {
-      if (!dragging) return;
+      if (!dragging || isMobileSheet) return;
       this.dragPos.x = baseX + (e.clientX - startX);
       this.dragPos.y = baseY + (e.clientY - startY);
       this.root.style.transform = `translate3d(${this.dragPos.x}px, ${this.dragPos.y}px, 0)`;
@@ -492,12 +524,24 @@ export class ConfigPanel {
       if (!dragging) return;
       dragging = false;
       try { this.titlebar.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
+
+      // On mobile bottom-sheet: tap header toggles open/close; swipe up opens, swipe down closes!
+      if (isMobileSheet) {
+        const dy = e.clientY - swipeStartY;
+        if (Math.abs(dy) < 10) {
+          this.root.classList.toggle('is-collapsed');
+        } else if (dy < -24) {
+          this.root.classList.remove('is-collapsed');
+        } else if (dy > 24) {
+          this.root.classList.add('is-collapsed');
+        }
+      }
     };
     this.titlebar.addEventListener('pointerup', end);
     this.titlebar.addEventListener('pointercancel', end);
 
     this.titlebar.addEventListener('dblclick', (e) => {
-      if (e.target.closest('button')) return;
+      if (e.target.closest('button') || window.innerWidth <= 640) return;
       this.dragPos.x = 0;
       this.dragPos.y = 0;
       this.root.style.transition = 'transform 0.3s cubic-bezier(0.22, 1, 0.36, 1)';

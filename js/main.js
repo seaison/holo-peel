@@ -11,9 +11,19 @@ import { ResidueLayer } from './residue.js';
 import { StickerAudio } from './audio.js';
 import { ConfigPanel } from './ui.js';
 
+function isPortraitMobile(w = window.innerWidth, h = window.innerHeight) {
+  return w <= 680 || (h > w * 1.15 && w < 860);
+}
+
 function computeResponsiveSize() {
   const w = window.innerWidth;
   const h = window.innerHeight;
+  if (isPortraitMobile(w, h)) {
+    // Generous, crisp non-overlapping vertical pair on portrait phones
+    const fitW = (w * 0.56) / 196;
+    const fitH = (h * 0.28) / 252;
+    return Math.max(0.68, Math.min(1.06, Math.min(fitW, fitH)));
+  }
   const ref = Math.min(w, h * 1.35);
   return Math.max(0.75, Math.min(1.22, ref / 940));
 }
@@ -157,20 +167,43 @@ async function init() {
     },
   });
 
+  // Adapt bottom hint wording cleanly for touch vs desktop
+  const isTouchEnv = window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+  if (hintEl && isTouchEnv) {
+    hintEl.textContent = '按住贴纸边缘撕起 · 悬空时双指可旋转 · 推气泡至边缘排出';
+  }
+
   let prevW = window.innerWidth;
   let prevH = window.innerHeight;
+  let prevPortrait = isPortraitMobile(prevW, prevH);
   window.addEventListener('resize', () => {
     const nw = window.innerWidth;
     const nh = window.innerHeight;
+    const nowPortrait = isPortraitMobile(nw, nh);
     const sx = nw / Math.max(1, prevW);
     const sy = nh / Math.max(1, prevH);
     prevW = nw;
     prevH = nh;
     renderer.resize();
     residue.resize();
-    for (const st of stickers) {
-      st.x *= sx;
-      st.y *= sy;
+
+    if (nowPortrait !== prevPortrait) {
+      prevPortrait = nowPortrait;
+      scene.size = computeResponsiveSize();
+      for (const st of stickers) {
+        st.applyScale(scene.size);
+        if (!st.isTornPiece && st.mode === 'stuck') {
+          const coords = nowPortrait && st.spec.atMobile ? st.spec.atMobile : st.spec.at;
+          st.x = coords[0] * nw;
+          st.y = coords[1] * nh;
+        }
+      }
+      panel.syncFromSticker();
+    } else {
+      for (const st of stickers) {
+        st.x *= sx;
+        st.y *= sy;
+      }
     }
   });
 
