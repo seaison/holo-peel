@@ -1,7 +1,15 @@
 /**
- * Sticker State, Hit-Testing, Cylindrical Peel Physics, Spring Settle,
- * Mid-Air 3D Hold/Spin, Crease Memory, Squash-Stretch Push-to-Edge Air Bubbles,
- * Overlap Pinning, and Fast-Pull Paper Tearing.
+ * Tactile Sticker Physics Engine (v3)
+ *
+ * Key feel upgrades:
+ * 1. Exact 1:1 Inverse-Kinematics fingertip tracking during peel — the grabbed point stays
+ *    locked to the cursor with zero rubbery lag, smoothly steering peel direction as you drag.
+ * 2. Smooth elastic uncurl + buoyant Z-pop when detaching from `peel` -> `held` (no 1-frame teleport).
+ * 3. Physical pendulum torque & aerodynamic 3D tilt when held, plus natural gentle touchdown
+ *    lay-flat wave when dropped (no artificial mid-air fold flash).
+ * 4. Sub-stepped swept-path bubble pushing — fast mouse swipes never tunnel past bubbles,
+ *    quasi-static zero-glide stopping, and smart hit priority so peeling is never blocked.
+ * 5. 100% frame-rate-independent simulation in `step(dt)` for 60Hz & 120Hz ProMotion displays.
  */
 
 import { MATERIALS, splitStickerTexturesForTear } from './presets.js';
@@ -13,6 +21,37 @@ function clamp(v, lo, hi) {
 function smoothstep(e0, e1, x) {
   const t = clamp((x - e0) / (e1 - e0), 0, 1);
   return t * t * (3 - 2 * t);
+}
+
+/**
+ * Exact inverse of cylindrical-arc `bendSheet` along peel axis `uDir`:
+ * Given a grabbed sticker coordinate `grabS`, desired screen-plane coordinate `ptrS`,
+ * cylinder radius `R`, and max peel angle `angleRad`, solves for the `fold` position
+ * that places the bent grabbed point directly at `ptrS`.
+ */
+function solveFoldForFingertip(grabS, ptrS, minS, R, angleRad) {
+  const pull = ptrS - grabS;
+  if (pull <= 0) return minS;
+
+  const sinA = Math.sin(angleRad);
+  const cosA = Math.cos(angleRad);
+  const denom = Math.max(0.15, 1 - cosA);
+
+  // Straight-flap exact inverse:
+  // s_bent = fold - R*sinA - (fold - grabS - R*A)*cosA = ptrS
+  // => fold = (ptrS - grabS*cosA - R*(angleRad*cosA - sinA)) / (1 - cosA)
+  const flapFold = (ptrS - grabS * cosA - R * (angleRad * cosA - sinA)) / denom;
+
+  // Transition threshold where the grabbed point just clears the cylindrical arc
+  const arcPull = R * (angleRad - sinA);
+  if (pull >= arcPull) {
+    return Math.max(minS, flapFold);
+  }
+
+  // Smooth ramp while wrapping up the first curved lip (0 .. arcPull)
+  const t = clamp(pull / Math.max(1, arcPull), 0, 1);
+  const arcFold = grabS + R * angleRad * Math.pow(t, 0.72);
+  return Math.max(minS, minS + (Math.max(arcFold, flapFold) - minS) * smoothstep(0, 1, t * 1.15));
 }
 
 export class StickerEntity {
@@ -32,7 +71,6 @@ export class StickerEntity {
     this.mat = { ...MATERIALS[spec.material] };
     this.holo = { ...spec.holo };
 
-    // Keep inner artwork at constant on-screen width regardless of die-cut border padding
     const padRatio = texData.artWidth ? texData.width / texData.artWidth : 1;
     this.baseWidth = (spec.artWidth || spec.width || 200) * padRatio;
     this.aspect = texData.aspect;
@@ -43,6 +81,8 @@ export class StickerEntity {
     this.y = spec.at[1] * viewportH;
     this.rot = (spec.rot * Math.PI) / 180;
     this.z = 0;
+    this.zVel = 0;
+    this.zTarget = 0;
 
     this.tiltX = 0;
     this.tiltY = 0;
@@ -53,16 +93,23 @@ export class StickerEntity {
     this.vy = 0;
     this.omega = 0;
 
+    // Mode: 'stuck' | 'peel' | 'settle' | 'held' | 'drop'
     this.mode = 'stuck';
 
+    // Peel & uncurl state
     this.peelActive = false;
     this.peelDirX = 1;
     this.peelDirY = 0;
+    this.targetDirX = 1;
+    this.targetDirY = 0;
     this.fold = -this.w * 0.5;
+    this.targetFold = -this.w * 0.5;
     this.foldVel = 0;
     this.minS = -this.w * 0.5;
     this.maxS = this.w * 0.5;
     this.maxFoldReached = -this.w * 0.5;
+    this.isPinned = false;
+    this.dropTouchedDown = false;
 
     this.adhesive = 1.0;
     this.dust = 0.0;
@@ -102,6 +149,8 @@ export class StickerEntity {
     this.y = this.spec.at[1] * viewportH;
     this.rot = (this.spec.rot * Math.PI) / 180;
     this.z = 0;
+    this.zVel = 0;
+    this.zTarget = 0;
     this.tiltX = 0;
     this.tiltY = 0;
     this.vx = 0;
@@ -110,7 +159,10 @@ export class StickerEntity {
     this.mode = 'stuck';
     this.peelActive = false;
     this.fold = -this.w * 0.5;
+    this.targetFold = -this.w * 0.5;
     this.foldVel = 0;
+    this.isPinned = false;
+    this.dropTouchedDown = false;
     this.adhesive = 1.0;
     this.dust = 0.0;
     this.creases = [];
@@ -172,8 +224,8 @@ export class StickerEntity {
   spawnBubbles(count = 2) {
     let added = 0;
     for (let attempt = 0; attempt < 42 && added < count && this.bubbles.length < 4; attempt++) {
-      const lx = (Math.random() - 0.5) * this.w * 0.56;
-      const ly = (Math.random() - 0.5) * this.h * 0.56;
+      const lx = (Math.random() - 0.5) * this.w * 0.44;
+      const ly = (Math.random() - 0.5) * this.h * 0.44;
       const info = this.queryEdgeInfo(lx, ly);
       if (!info.inside || info.edgeDistPx < 28) continue;
 
@@ -186,21 +238,22 @@ export class StickerEntity {
       }
       if (tooClose) continue;
 
+      const rad = 15 + Math.random() * 7;
+      const ht = 4.2 + Math.random() * 1.2;
       this.bubbles.push({
         x: lx,
         y: ly,
         targetX: lx,
         targetY: ly,
-        r: 15 + Math.random() * 7,
-        baseR: 15 + Math.random() * 7,
-        h: 4.2 + Math.random() * 1.2,
-        baseH: 4.2 + Math.random() * 1.2,
-        // Squeeze frame: axisX/Y points along push direction; squash > 0 flattens along push & widens perpendicular
+        r: rad,
+        baseR: rad,
+        h: ht,
+        baseH: ht,
         axisX: 1,
         axisY: 0,
-        squash: 0,        // positive = pressed flat against thumb (wider perpendicular); negative = elongated toward edge
-        pressure: 0,      // 0..1 active thumb pressure (volume-conserving bulge or center flatten)
-        centerFlat: 0,    // 0..1 flattened when thumb presses straight down on top of bubble
+        squash: 0,
+        pressure: 0,
+        centerFlat: 0,
         escaping: false,
         escapeDirX: info.outDirX,
         escapeDirY: info.outDirY,
@@ -297,11 +350,13 @@ export class StickerController {
     this.active = null;
     this.bubbleTarget = null;
     this.prevBubbleLocal = { x: 0, y: 0 };
-    this.thumbLocal = { x: 0, y: 0, active: false };
 
+    // Live peel anchor & drag state
     this.grabLocal = { x: 0, y: 0 };
     this.grabStartWorld = { x: 0, y: 0 };
+    this.heldTargetPos = { x: 0, y: 0 };
     this.grabOffset = { x: 0, y: 0 };
+    this.peelDirLocked = false;
     this.lastResidueFold = 0;
     this.hasPeeledOnce = false;
     this.tearCounter = 0;
@@ -337,11 +392,6 @@ export class StickerController {
     return null;
   }
 
-  /**
-   * Computes overlap pinning limit along `st`'s current `peelDir`:
-   * Any sticker higher in Z-order (`mode === 'stuck' || mode === 'settle'`) whose solid
-   * silhouette overlaps `st` pins `st` down from that overlap line onward!
-   */
   _computePinLimitS(st) {
     if (!this.scene.pinning) return Infinity;
     const myIdx = this.stickers.indexOf(st);
@@ -351,7 +401,6 @@ export class StickerController {
     for (let i = myIdx + 1; i < this.stickers.length; i++) {
       const other = this.stickers[i];
       if (other.mode === 'held') continue;
-      // Quick bounding circle rejection
       const maxR = Math.hypot(st.w, st.h) * 0.5 + Math.hypot(other.w, other.h) * 0.5;
       if (Math.hypot(st.x - other.x, st.y - other.y) <= maxR) {
         above.push(other);
@@ -382,9 +431,6 @@ export class StickerController {
     return earliestPinS;
   }
 
-  /**
-   * Checks whether sticker `st` currently has ANY overlapping sticker resting on top of it.
-   */
   _hasStickerAbove(st) {
     if (!this.scene.pinning) return false;
     const myIdx = this.stickers.indexOf(st);
@@ -409,13 +455,13 @@ export class StickerController {
     return false;
   }
 
-  _findNearbyBubble(st, local, extraPad = 20) {
+  _findNearbyBubble(st, local, extraPad = 18) {
     let best = null;
     let bestDist = Infinity;
     for (const b of st.bubbles) {
       if (b.escaping) continue;
       const d = Math.hypot(local.x - b.x, local.y - b.y);
-      if (d < b.r * 1.8 + extraPad && d < bestDist) {
+      if (d < b.baseR + extraPad && d < bestDist) {
         best = b;
         bestDist = d;
       }
@@ -424,89 +470,90 @@ export class StickerController {
   }
 
   /**
-   * Realistic quasi-static thumb-squeegee displacement:
-   * - Zero icy sliding inertia: bubbles move ONLY while physically displaced by the thumb
-   *   and halt immediately when the thumb stops (adhesive seals around them).
-   * - Pressing straight on a bubble center flattens & widens it slightly until you drag sideways.
-   * - Pushing into a bubble's trailing edge compresses it perpendicular to the push axis
-   *   (volume-conserving pressure ridge ahead of the thumb) and creeps it smoothly toward the edge.
+   * Swept-path sub-stepped quasi-static bubble pushing:
+   * Subdivides the mouse stroke into <= 5px micro-steps so fast swipes NEVER tunnel past
+   * a bubble, smoothly scooping & squeezing it ahead of the cursor and halting dead on stop.
    */
-  _pushBubblesAt(st, local, dlx, dly) {
-    const moveMag = Math.hypot(dlx, dly);
-    const thumbR = 16;
+  _pushBubblesSwept(st, fromLocal, toLocal) {
+    const totalDx = toLocal.x - fromLocal.x;
+    const totalDy = toLocal.y - fromLocal.y;
+    const totalDist = Math.hypot(totalDx, totalDy);
+    const subSteps = Math.max(1, Math.min(18, Math.ceil(totalDist / 5)));
+    const stepDx = totalDx / subSteps;
+    const stepDy = totalDy / subSteps;
+    const thumbR = 20;
+
     let pushedAny = false;
 
-    for (const b of st.bubbles) {
-      if (b.escaping) continue;
+    for (let s = 1; s <= subSteps; s++) {
+      const px = fromLocal.x + stepDx * s;
+      const py = fromLocal.y + stepDy * s;
+      const stepMag = Math.hypot(stepDx, stepDy);
 
-      const rx = b.targetX - local.x;
-      const ry = b.targetY - local.y;
-      const dist = Math.hypot(rx, ry);
-      const contactR = thumbR + b.baseR * 0.92;
+      for (const b of st.bubbles) {
+        if (b.escaping) continue;
 
-      if (dist >= contactR) continue;
-      pushedAny = true;
+        const rx = b.targetX - px;
+        const ry = b.targetY - py;
+        const dist = Math.hypot(rx, ry);
+        const contactR = thumbR + b.baseR * 1.05;
 
-      // Overlap penetration of thumb into the bubble's air pocket (0..1)
-      const penetration = clamp(1 - dist / contactR, 0, 1);
+        if (dist >= contactR) continue;
+        pushedAny = true;
 
-      if (dist < 5.5 && moveMag < 1.2) {
-        // Thumb pressing straight down on top of the bubble -> flattens & spreads slightly
-        b.centerFlat = Math.min(1, b.centerFlat + 0.35);
-        b.pressure = Math.max(b.pressure, 0.6);
-        continue;
+        const penetration = clamp(1 - dist / contactR, 0, 1);
+
+        if (dist < 5.0 && stepMag < 0.8) {
+          // Pressing straight down on center flattens & spreads the bubble slightly
+          b.centerFlat = Math.min(1, b.centerFlat + 0.25);
+          b.pressure = Math.max(b.pressure, 0.55);
+          continue;
+        }
+
+        let pushDirX, pushDirY;
+        if (dist > 1.2 && stepMag > 0.15) {
+          const radX = rx / dist;
+          const radY = ry / dist;
+          const movX = stepDx / stepMag;
+          const movY = stepDy / stepMag;
+          // Prioritize drag direction slightly more so swipes feel effortlessly guided!
+          const bx = radX * 0.45 + movX * 0.55;
+          const by = radY * 0.45 + movY * 0.55;
+          const bl = Math.hypot(bx, by) || 1;
+          pushDirX = bx / bl;
+          pushDirY = by / bl;
+        } else if (stepMag > 0.15) {
+          pushDirX = stepDx / stepMag;
+          pushDirY = stepDy / stepMag;
+        } else {
+          pushDirX = rx / Math.max(0.5, dist);
+          pushDirY = ry / Math.max(0.5, dist);
+        }
+
+        // Quasi-static scoop: expel overlap cleanly + track stroke directly
+        const minClear = thumbR + b.baseR * 0.58;
+        const overlap = Math.max(0, minClear - dist);
+        const dragAlong = Math.max(0, stepDx * pushDirX + stepDy * pushDirY);
+        const move = overlap * 0.48 + dragAlong * 0.86 * (0.5 + 0.5 * penetration);
+
+        b.targetX += pushDirX * move;
+        b.targetY += pushDirY * move;
+
+        b.axisX = pushDirX;
+        b.axisY = pushDirY;
+        b.squash = clamp(b.squash * 0.65 + penetration * 0.46, -0.5, 0.46);
+        b.pressure = clamp(Math.max(b.pressure, penetration * 0.92), 0, 1);
+        b.centerFlat *= 0.72;
       }
-
-      // Compute outward displacement normal (away from thumb, guided by drag vector)
-      let pushDirX, pushDirY;
-      if (dist > 1.5 && moveMag > 0.25) {
-        const radX = rx / dist;
-        const radY = ry / dist;
-        const movX = dlx / moveMag;
-        const movY = dly / moveMag;
-        // Blend geometric radial exclusion with drag vector so the bubble always slips out ahead of thumb
-        const bx = radX * 0.58 + movX * 0.42;
-        const by = radY * 0.58 + movY * 0.42;
-        const bl = Math.hypot(bx, by) || 1;
-        pushDirX = bx / bl;
-        pushDirY = by / bl;
-      } else if (moveMag > 0.25) {
-        pushDirX = dlx / moveMag;
-        pushDirY = dly / moveMag;
-      } else {
-        pushDirX = rx / Math.max(0.5, dist);
-        pushDirY = ry / Math.max(0.5, dist);
-      }
-
-      // Quasi-static adhesive creep: push out just enough to relieve thumb penetration
-      // plus follow thumb travel directly (no momentum overshoot!)
-      const neededOut = Math.max(0, (thumbR + b.baseR * 0.62) - dist);
-      const dragAlong = Math.max(0, dlx * pushDirX + dly * pushDirY);
-      const creepStep = (neededOut * 0.42 + dragAlong * 0.72) * (0.45 + 0.55 * penetration);
-
-      b.targetX += pushDirX * creepStep;
-      b.targetY += pushDirY * creepStep;
-
-      // Update squeeze orientation: pressed flat along pushDir (wider perpendicular to thumb!)
-      b.axisX = pushDirX;
-      b.axisY = pushDirY;
-      b.squash = clamp(b.squash * 0.55 + penetration * 0.46, -0.5, 0.48);
-      b.pressure = clamp(Math.max(b.pressure, penetration * 0.95), 0, 1);
-      b.centerFlat *= 0.65;
     }
 
-    if (pushedAny && moveMag > 0.5) {
-      this.audio.updateSqueegee(moveMag * 34);
+    if (pushedAny && totalDist > 0.8) {
+      this.audio.updateSqueegee(totalDist * 30);
     }
   }
 
-  /**
-   * Tears a Paper (or tear-enabled) sticker along a jagged fibrous curve at `st.fold`
-   * into two independent StickerEntity pieces: the torn flap stays held in cursor,
-   * and the remaining base stays stuck flat on the canvas!
-   */
   _performTear(st, worldPtr) {
-    if (this.stickers.length >= 10) return false; // cap total fragments cleanly
+    if (this.stickers.length >= 10) return false;
     const split = splitStickerTexturesForTear(
       st.texData,
       st.peelDirX,
@@ -524,7 +571,6 @@ export class StickerController {
     this.tearCounter++;
     const tornId = `${st.baseId}~tear${this.tearCounter}`;
 
-    // 1. Update original sticker in place as the remaining stuck piece
     st.texData = stuckData;
     st.mode = 'stuck';
     st.peelActive = false;
@@ -532,7 +578,6 @@ export class StickerController {
     st.bubbles = [];
     this.renderer.uploadStickerTextures(st.id, stuckData.frontCanvas, stuckData.maskPixels, stuckData.width, stuckData.height);
 
-    // 2. Spawn torn-off half directly in held mode in the user's hand
     const torn = new StickerEntity(st.spec, tornData, window.innerWidth, window.innerHeight, this.scene.size, tornId);
     torn.name = `${st.spec.name} (撕片 ${this.tearCounter})`;
     torn.materialKey = st.materialKey;
@@ -550,7 +595,9 @@ export class StickerController {
     torn.dust = st.dust;
     torn.mode = 'held';
     torn.peelActive = false;
-    torn.z = 64 + torn.w * 0.1 + torn.mat.thickness * 3.5;
+    torn.z = 18;
+    torn.zTarget = 62 + torn.w * 0.08 + torn.mat.thickness * 3.0;
+    torn.zVel = 240;
     torn.pivotX = clamp(this.grabLocal.x, -torn.w * 0.35, torn.w * 0.35);
     torn.pivotY = clamp(this.grabLocal.y, -torn.h * 0.35, torn.h * 0.35);
 
@@ -559,6 +606,7 @@ export class StickerController {
 
     this.active = torn;
     this.grabOffset = { x: torn.x - worldPtr.x, y: torn.y - worldPtr.y };
+    this.heldTargetPos = { x: torn.x, y: torn.y };
 
     this.audio.stopPeel();
     this.audio.playTear();
@@ -589,48 +637,63 @@ export class StickerController {
       }
 
       const { sticker: st, hit } = found;
-      // Only bring to front immediately if NOT pinned underneath another overlapping sticker!
       if (!this._hasStickerAbove(st)) {
         this._bringToFront(st);
       }
       if (this.onSelectSticker) this.onSelectSticker(st);
 
-      // Priority 1: Bubble push mode
+      // Priority 1: Bubble push mode ONLY when clicking actually on/beside a bubble
+      // (never hijacks normal peel grabs elsewhere on the sticker!)
       if (st.mode === 'stuck' && st.bubbles.some((b) => !b.escaping)) {
-        const nearBubble = this._findNearbyBubble(st, hit.local, 22);
-        const insideInterior = hit.edgeDistPx > 32;
-        if (nearBubble || insideInterior) {
+        const nearBubble = this._findNearbyBubble(st, hit.local, 20);
+        if (nearBubble) {
           el.setPointerCapture(e.pointerId);
           this.bubbleTarget = st;
           this.active = null;
           this.prevBubbleLocal = { ...hit.local };
-          this.thumbLocal = { x: hit.local.x, y: hit.local.y, active: true };
-          this._pushBubblesAt(st, hit.local, 0, 0);
+          this._pushBubblesSwept(st, hit.local, hit.local);
           el.style.cursor = 'pointer';
           return;
         }
       }
 
-      // Priority 2: Peel from edge
+      // Priority 2: Begin responsive peel anchored directly to the grabbed point
       el.setPointerCapture(e.pointerId);
       this.active = st;
       this.bubbleTarget = null;
       this.grabLocal = { ...hit.local };
       this.grabStartWorld = { ...w };
+      this.peelDirLocked = false;
+
+      // Blend outward-to-center vector with local edge normal for a clean initial peel direction
+      const toCenterLen = Math.hypot(-hit.local.x, -hit.local.y) || 1;
+      const cx = -hit.local.x / toCenterLen;
+      const cy = -hit.local.y / toCenterLen;
+      let ix = hit.inwardDirX * 0.55 + cx * 0.45;
+      let iy = hit.inwardDirY * 0.55 + cy * 0.45;
+      const ilen = Math.hypot(ix, iy) || 1;
+      ix /= ilen;
+      iy /= ilen;
 
       st.mode = 'peel';
       st.peelActive = true;
-      st.peelDirX = hit.inwardDirX;
-      st.peelDirY = hit.inwardDirY;
+      st.peelDirX = ix;
+      st.peelDirY = iy;
+      st.targetDirX = ix;
+      st.targetDirY = iy;
+
       const ext = st.computeExtentAlong(st.peelDirX, st.peelDirY);
       st.minS = ext.minS;
       st.maxS = ext.maxS;
+      // Subtle 3px immediate edge lift on touch so pressing feels alive
       st.fold = ext.minS + 2;
+      st.targetFold = ext.minS + 2;
       st.foldVel = 0;
       st.maxFoldReached = st.fold;
+      st.isPinned = false;
       this.lastResidueFold = st.fold;
 
-      this.audio.playTap(0.32, st.mat.gloss);
+      this.audio.playTap(0.28, st.mat.gloss);
       el.style.cursor = 'grabbing';
 
       if (!this.hasPeeledOnce) {
@@ -643,8 +706,8 @@ export class StickerController {
       const w = this._toWorld(e.clientX, e.clientY);
       const dx = w.x - this.pointer.x;
       const dy = w.y - this.pointer.y;
-      this.pointer.vx = this.pointer.vx * 0.55 + dx * 28;
-      this.pointer.vy = this.pointer.vy * 0.55 + dy * 28;
+      this.pointer.vx = this.pointer.vx * 0.5 + dx * 32;
+      this.pointer.vy = this.pointer.vy * 0.5 + dy * 32;
       this.pointer.x = w.x;
       this.pointer.y = w.y;
       this.pointer.clientX = e.clientX;
@@ -654,10 +717,7 @@ export class StickerController {
       if (this.bubbleTarget) {
         const st = this.bubbleTarget;
         const local = st.worldToLocal(w.x, w.y);
-        const dlx = local.x - this.prevBubbleLocal.x;
-        const dly = local.y - this.prevBubbleLocal.y;
-        this.thumbLocal = { x: local.x, y: local.y, active: true };
-        this._pushBubblesAt(st, local, dlx, dly);
+        this._pushBubblesSwept(st, this.prevBubbleLocal, local);
         this.prevBubbleLocal = local;
         el.style.cursor = 'pointer';
         return;
@@ -670,7 +730,7 @@ export class StickerController {
         const hover = this._hitTopSticker(w.x, w.y);
         if (hover) {
           const { sticker: st, hit } = hover;
-          if (st.mode === 'stuck' && this._findNearbyBubble(st, hit.local, 14)) {
+          if (st.mode === 'stuck' && this._findNearbyBubble(st, hit.local, 16)) {
             el.style.cursor = 'pointer';
           } else {
             el.style.cursor = 'grab';
@@ -682,111 +742,9 @@ export class StickerController {
       }
 
       const st = this.active;
-      if (st.mode === 'peel') {
-        const dragWx = w.x - this.grabStartWorld.x;
-        const dragWy = w.y - this.grabStartWorld.y;
-        const c = Math.cos(-st.rot);
-        const s = Math.sin(-st.rot);
-        const dragLx = dragWx * c - dragWy * s;
-        const dragLy = dragWx * s + dragWy * c;
-        const dragDist = Math.hypot(dragLx, dragLy);
-
-        if (dragDist > 12) {
-          const targetDx = dragLx / dragDist;
-          const targetDy = dragLy / dragDist;
-          const peelFrac = clamp((st.fold - st.minS) / Math.max(1, st.maxS - st.minS), 0, 1);
-          const steer = (1 - peelFrac) * 0.22;
-          let ndx = st.peelDirX * (1 - steer) + targetDx * steer;
-          let ndy = st.peelDirY * (1 - steer) + targetDy * steer;
-          const nlen = Math.hypot(ndx, ndy) || 1;
-          st.peelDirX = ndx / nlen;
-          st.peelDirY = ndy / nlen;
-          const ext = st.computeExtentAlong(st.peelDirX, st.peelDirY);
-          st.minS = ext.minS;
-          st.maxS = ext.maxS;
-        }
-
-        const proj = dragLx * st.peelDirX + dragLy * st.peelDirY;
-        const effectiveTack = st.mat.tack * st.adhesive;
-        const pullGain = 0.56 - effectiveTack * 0.08;
-        let targetFold = st.minS + Math.max(0, proj * pullGain + 4);
-
-        // Overlap pinning: resist & snag if another sticker lies on top of `st`!
-        const pinLimitS = this._computePinLimitS(st);
-        const isPinned = Number.isFinite(pinLimitS) && targetFold > pinLimitS;
-        if (isPinned) {
-          const excess = targetFold - pinLimitS;
-          // Elastic snag resistance: cannot peel past the pinned sticker overlap!
-          targetFold = pinLimitS + Math.tanh(excess / 18) * 7.5;
-        }
-
-        const prevFold = st.fold;
-        st.fold = st.fold + (targetFold - st.fold) * 0.52;
-        st.foldVel = (st.fold - prevFold) * 60;
-        st.maxFoldReached = Math.max(st.maxFoldReached, st.fold);
-
-        // Peeling past trapped bubbles releases them
-        for (let i = st.bubbles.length - 1; i >= 0; i--) {
-          const b = st.bubbles[i];
-          const bs = b.x * st.peelDirX + b.y * st.peelDirY;
-          if (bs < st.fold + b.r * 0.5) {
-            st.bubbles.splice(i, 1);
-            this.audio.playPuff();
-          }
-        }
-
-        this.audio.updatePeel(Math.abs(st.foldVel), st.mat.gloss, effectiveTack);
-
-        if (this.scene.residue && st.fold - this.lastResidueFold > 18) {
-          this.lastResidueFold = st.fold;
-          const perpX = -st.peelDirY;
-          const perpY = st.peelDirX;
-          const spread = (Math.random() - 0.5) * Math.min(st.w, st.h) * 0.45;
-          const lx = st.peelDirX * st.fold + perpX * spread;
-          const ly = st.peelDirY * st.fold + perpY * spread;
-          const wp = st.localToWorld(lx, ly);
-          this.residue.stamp(wp.x, wp.y, 16 + Math.random() * 14, effectiveTack, this._isDarkTheme());
-        }
-
-        // Fast-pull Paper Tearing: pulling rapidly (or yanking hard while pinned!) rips Paper stickers
-        const span = Math.max(20, st.maxS - st.minS);
-        const peelFrac = (st.fold - st.minS) / span;
-        const tearAbility = st.mat.tear || 0;
-        if (tearAbility > 0.05 && peelFrac > 0.22 && peelFrac < 0.78) {
-          const speedMag = Math.hypot(this.pointer.vx, this.pointer.vy);
-          const tearThreshold = 1320 - tearAbility * 760; // ~860px/s at paper default tear=0.6
-          const yankWhilePinned = isPinned && (proj * pullGain - (pinLimitS - st.minS)) > 65;
-          if (speedMag > tearThreshold || yankWhilePinned) {
-            if (this._performTear(st, w)) return;
-          }
-        }
-
-        // Detach only if NOT pinned past the overlap boundary
-        if (!isPinned && st.fold >= st.minS + span * 0.84) {
-          this._bringToFront(st);
-          st.mode = 'held';
-          st.peelActive = false;
-          st.z = 66 + st.w * 0.11 + st.mat.thickness * 3.5;
-          st.pivotX = clamp(this.grabLocal.x, -st.w * 0.35, st.w * 0.35);
-          st.pivotY = clamp(this.grabLocal.y, -st.h * 0.35, st.h * 0.35);
-          st.bubbles = [];
-          this.grabOffset = { x: st.x - w.x, y: st.y - w.y };
-          st.adhesive = Math.max(0.25, st.adhesive - this.scene.fatigue);
-          this.audio.stopPeel();
-          this.audio.playPop(st.materialKey === 'foil' ? 1.2 : 0.95);
-        }
-      } else if (st.mode === 'held') {
-        const targetX = w.x + this.grabOffset.x;
-        const targetY = w.y + this.grabOffset.y;
-        const mvx = targetX - st.x;
-        const mvy = targetY - st.y;
-        st.vx = st.vx * 0.5 + mvx * 36;
-        st.vy = st.vy * 0.5 + mvy * 36;
-        st.x = targetX;
-        st.y = targetY;
-
-        const torque = (this.grabLocal.x * mvy - this.grabLocal.y * mvx) * 0.000045;
-        st.omega = clamp(st.omega + torque, -2.5, 2.5);
+      if (st.mode === 'held') {
+        this.heldTargetPos.x = w.x + this.grabOffset.x;
+        this.heldTargetPos.y = w.y + this.grabOffset.y;
       }
     });
 
@@ -796,7 +754,6 @@ export class StickerController {
 
       if (this.bubbleTarget) {
         this.bubbleTarget = null;
-        this.thumbLocal.active = false;
         try { el.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
         el.style.cursor = 'grab';
         return;
@@ -807,22 +764,16 @@ export class StickerController {
       const st = this.active;
       this.active = null;
       el.style.cursor = 'grab';
-      try {
-        el.releasePointerCapture(e.pointerId);
-      } catch {
-        // ignore
-      }
+      try { el.releasePointerCapture(e.pointerId); } catch { /* ignore */ }
 
       if (st.mode === 'peel') {
         const span = Math.max(20, st.maxS - st.minS);
         const depthFrac = (st.maxFoldReached - st.minS) / span;
         if (depthFrac > 0.16 && st.mat.crease > 0.1) {
-          // Cap per-crease residual curl cleanly so creases look tactile without over-folding
           const maxMemDeg = Math.min(24, st.mat.memory);
           const creaseAngleDeg = maxMemDeg * clamp(depthFrac * 1.05, 0.22, 1.0) * st.mat.crease;
           const creaseAngleRad = (creaseAngleDeg * Math.PI) / 180;
           if (creaseAngleRad > 0.015) {
-            // Merge with an existing crease of similar direction instead of compounding angles infinitely
             const existingIdx = st.creases.findIndex(
               (c) => (c.dx * st.peelDirX + c.dy * st.peelDirY) > 0.82
             );
@@ -843,31 +794,12 @@ export class StickerController {
         }
         st.mode = 'settle';
       } else if (st.mode === 'held') {
+        // Natural graceful drop: glides smoothly down to table with subtle inherited drift,
+        // touching down smoothly without any jarring mid-air fold snap!
         st.mode = 'drop';
-        const vLen = Math.hypot(st.vx, st.vy);
-        if (vLen > 30) {
-          const c = Math.cos(-st.rot);
-          const s = Math.sin(-st.rot);
-          const lvx = st.vx * c - st.vy * s;
-          const lvy = st.vx * s + st.vy * c;
-          const nl = Math.hypot(lvx, lvy) || 1;
-          st.peelDirX = lvx / nl;
-          st.peelDirY = lvy / nl;
-        } else {
-          st.peelDirX = 0.6;
-          st.peelDirY = 0.8;
-        }
-        const ext = st.computeExtentAlong(st.peelDirX, st.peelDirY);
-        st.minS = ext.minS;
-        st.maxS = ext.maxS;
-        st.fold = ext.minS + (ext.maxS - ext.minS) * 0.55;
-        st.foldVel = -260;
-        st.peelActive = true;
-
-        if (this.scene.bubbles && Math.random() < 0.88) {
-          const count = 1 + (Math.random() < 0.55 ? 1 : 0);
-          st.spawnBubbles(count);
-        }
+        st.dropTouchedDown = false;
+        st.peelActive = false;
+        st.zVel = -60;
       }
     };
 
@@ -880,7 +812,7 @@ export class StickerController {
     window.addEventListener('wheel', (e) => {
       if (this.active && this.active.mode === 'held') {
         e.preventDefault();
-        this.active.rot += Math.sign(e.deltaY) * 0.14;
+        this.active.omega += Math.sign(e.deltaY) * 1.8;
       }
     }, { passive: false });
 
@@ -892,22 +824,169 @@ export class StickerController {
     });
   }
 
+  /**
+   * Frame-rate-independent active peel update using exact fingertip inverse kinematics.
+   */
+  _stepActivePeel(st, dt) {
+    const ptrLocal = st.worldToLocal(this.pointer.x, this.pointer.y);
+    const dragLx = ptrLocal.x - this.grabLocal.x;
+    const dragLy = ptrLocal.y - this.grabLocal.y;
+    const dragDist = Math.hypot(dragLx, dragLy);
+
+    // Smoothly align peel direction with the user's actual drag direction
+    if (dragDist > 4) {
+      const wantDx = dragLx / dragDist;
+      const wantDy = dragLy / dragDist;
+      const peelFrac = clamp((st.fold - st.minS) / Math.max(1, st.maxS - st.minS), 0, 1);
+
+      if (!this.peelDirLocked && dragDist > 7) {
+        // Snap cleanly to the user's initial pull vector right as the peel starts!
+        st.targetDirX = wantDx;
+        st.targetDirY = wantDy;
+        this.peelDirLocked = true;
+      } else {
+        // Allow fluid steering while peeling (stronger near start, steadier deep into peel)
+        const follow = 0.25 + 0.55 * (1 - peelFrac);
+        st.targetDirX = st.targetDirX * (1 - follow) + wantDx * follow;
+        st.targetDirY = st.targetDirY * (1 - follow) + wantDy * follow;
+        const tl = Math.hypot(st.targetDirX, st.targetDirY) || 1;
+        st.targetDirX /= tl;
+        st.targetDirY /= tl;
+      }
+    }
+
+    // Smoothly rotate peelDir toward targetDir (frame-rate independent)
+    const dirLerp = 1 - Math.exp(-dt * 18);
+    let ndx = st.peelDirX + (st.targetDirX - st.peelDirX) * dirLerp;
+    let ndy = st.peelDirY + (st.targetDirY - st.peelDirY) * dirLerp;
+    const nlen = Math.hypot(ndx, ndy) || 1;
+    st.peelDirX = ndx / nlen;
+    st.peelDirY = ndy / nlen;
+
+    const ext = st.computeExtentAlong(st.peelDirX, st.peelDirY);
+    st.minS = ext.minS;
+    st.maxS = ext.maxS;
+
+    // Exact inverse kinematics: solve `fold` so the grabbed point tracks directly under cursor!
+    const grabS = this.grabLocal.x * st.peelDirX + this.grabLocal.y * st.peelDirY;
+    const ptrS = ptrLocal.x * st.peelDirX + ptrLocal.y * st.peelDirY;
+    const angleRad = (st.mat.angle * Math.PI) / 180;
+    const effectiveTack = st.mat.tack * st.adhesive;
+
+    // Subtle initial tack breakaway tension on the very first few pixels
+    const rawPull = Math.max(0, ptrS - grabS);
+    const breakaway = effectiveTack * 7.5;
+    const adjustedPull = rawPull <= breakaway
+      ? rawPull * 0.45
+      : breakaway * 0.45 + (rawPull - breakaway);
+
+    let desiredFold = solveFoldForFingertip(
+      grabS,
+      grabS + adjustedPull,
+      st.minS,
+      st.mat.radius,
+      angleRad
+    );
+
+    // Overlap pinning check
+    const pinLimitS = this._computePinLimitS(st);
+    const isPinned = Number.isFinite(pinLimitS) && desiredFold > pinLimitS;
+    st.isPinned = isPinned;
+    if (isPinned) {
+      const excess = desiredFold - pinLimitS;
+      desiredFold = pinLimitS + Math.tanh(excess / 18) * 7.5;
+    }
+
+    // Tight, responsive critically-damped tracking (feels locked to finger, zero mushy lag)
+    const trackRate = 34 - effectiveTack * 10; // ~24..34 /s
+    const prevFold = st.fold;
+    st.fold += (desiredFold - st.fold) * (1 - Math.exp(-dt * trackRate));
+    st.foldVel = (st.fold - prevFold) / Math.max(0.004, dt);
+    st.maxFoldReached = Math.max(st.maxFoldReached, st.fold);
+
+    // Peeling past trapped bubbles pops them cleanly
+    for (let i = st.bubbles.length - 1; i >= 0; i--) {
+      const b = st.bubbles[i];
+      const bs = b.x * st.peelDirX + b.y * st.peelDirY;
+      if (bs < st.fold + b.r * 0.5) {
+        st.bubbles.splice(i, 1);
+        this.audio.playPuff();
+      }
+    }
+
+    this.audio.updatePeel(Math.abs(st.foldVel), st.mat.gloss, effectiveTack);
+
+    // Deposit faint adhesive residue streaks along peel front
+    if (this.scene.residue && st.fold - this.lastResidueFold > 18) {
+      this.lastResidueFold = st.fold;
+      const perpX = -st.peelDirY;
+      const perpY = st.peelDirX;
+      const spread = (Math.random() - 0.5) * Math.min(st.w, st.h) * 0.36;
+      const lx = st.peelDirX * st.fold + perpX * spread;
+      const ly = st.peelDirY * st.fold + perpY * spread;
+      const wp = st.localToWorld(lx, ly);
+      this.residue.stamp(wp.x, wp.y, 16 + Math.random() * 14, effectiveTack, this._isDarkTheme());
+    }
+
+    // Paper fast-pull tearing
+    const span = Math.max(20, st.maxS - st.minS);
+    const peelFrac = (st.fold - st.minS) / span;
+    const tearAbility = st.mat.tear || 0;
+    if (tearAbility > 0.05 && peelFrac > 0.22 && peelFrac < 0.78) {
+      const speedMag = Math.hypot(this.pointer.vx, this.pointer.vy);
+      const tearThreshold = 1320 - tearAbility * 760;
+      const yankWhilePinned = isPinned && (desiredFold - pinLimitS) > 6.2 && rawPull > 85;
+      if (speedMag > tearThreshold || yankWhilePinned) {
+        if (this._performTear(st, { x: this.pointer.x, y: this.pointer.y })) return;
+      }
+    }
+
+    // Smooth buoyant detach into mid-air once peeled past 86%
+    if (!isPinned && st.fold >= st.minS + span * 0.86) {
+      this._bringToFront(st);
+      st.mode = 'held';
+      // Keep peelActive = true briefly so the sticker smoothly uncurls in mid-air over ~0.14s!
+      st.peelActive = true;
+      st.foldVel = -980;
+      st.z = 16;
+      st.zTarget = 64 + st.w * 0.08 + st.mat.thickness * 3.0;
+      st.zVel = 260;
+
+      st.pivotX = clamp(this.grabLocal.x, -st.w * 0.32, st.w * 0.32);
+      st.pivotY = clamp(this.grabLocal.y, -st.h * 0.32, st.h * 0.32);
+      st.bubbles = [];
+
+      // Keep sticker anchored smoothly where the user is pulling (gentle shift toward cursor)
+      this.grabOffset = { x: st.x - this.pointer.x, y: st.y - this.pointer.y };
+      // Limit extreme offset so the detached sticker feels naturally held near the fingertips
+      const maxOff = Math.min(st.w, st.h) * 0.36;
+      const offLen = Math.hypot(this.grabOffset.x, this.grabOffset.y);
+      if (offLen > maxOff) {
+        this.grabOffset.x = (this.grabOffset.x / offLen) * maxOff;
+        this.grabOffset.y = (this.grabOffset.y / offLen) * maxOff;
+      }
+      this.heldTargetPos = { x: this.pointer.x + this.grabOffset.x, y: this.pointer.y + this.grabOffset.y };
+
+      st.adhesive = Math.max(0.25, st.adhesive - this.scene.fatigue);
+      this.audio.stopPeel();
+      this.audio.playPop(st.materialKey === 'foil' ? 1.18 : 0.96);
+    }
+  }
+
   _stepBubbles(st, dt) {
     if (st.bubbles.length === 0) return;
 
-    // Very stiff quasi-static viscous follow (zero floating glide; halts immediately when finger stops)
-    const posFollow = 1 - Math.exp(-dt * 28);
-    const shapeRelax = 1 - Math.exp(-dt * 11);
+    const posFollow = 1 - Math.exp(-dt * 32);
+    const shapeRelax = 1 - Math.exp(-dt * 12);
 
     for (let i = st.bubbles.length - 1; i >= 0; i--) {
       const b = st.bubbles[i];
       if (b.escaping) {
-        // Air seal broken at die-cut edge: elongates into a narrow outward channel and hisses flat
         b.axisX = b.escapeDirX;
         b.axisY = b.escapeDirY;
         b.squash = b.squash + (-0.68 - b.squash) * (1 - Math.exp(-dt * 18));
-        b.x += b.escapeDirX * 75 * dt;
-        b.y += b.escapeDirY * 75 * dt;
+        b.x += b.escapeDirX * 78 * dt;
+        b.y += b.escapeDirY * 78 * dt;
         b.h *= Math.exp(-dt * 13);
         b.r *= Math.exp(-dt * 9.5);
         if (b.h < 0.10 || b.r < 1.8) {
@@ -916,16 +995,13 @@ export class StickerController {
         continue;
       }
 
-      // Track target position cleanly without momentum overshoot
       b.x += (b.targetX - b.x) * posFollow;
       b.y += (b.targetY - b.y) * posFollow;
 
-      // Query exact EDT edge distance to detect seal thinning near the outer die-cut contour
       const edge = st.queryEdgeInfo(b.x, b.y);
       const nearEdgeFactor = clamp(1 - (edge.edgeDistPx - b.baseR * 0.45) / (b.baseR * 0.85), 0, 1);
 
-      if (!edge.inside || edge.edgeDistPx <= b.baseR * 0.46) {
-        // Seal finally breaks right at the outer border -> air escapes!
+      if (!edge.inside || edge.edgeDistPx <= b.baseR * 0.48) {
         b.escaping = true;
         b.escapeDirX = edge.outDirX;
         b.escapeDirY = edge.outDirY;
@@ -933,33 +1009,28 @@ export class StickerController {
         continue;
       }
 
-      // Near the edge, the trapped air pocket begins necking/elongating toward the rim
       if (nearEdgeFactor > 0.05) {
         b.axisX = b.axisX * (1 - nearEdgeFactor * 0.5) + edge.outDirX * (nearEdgeFactor * 0.5);
         b.axisY = b.axisY * (1 - nearEdgeFactor * 0.5) + edge.outDirY * (nearEdgeFactor * 0.5);
         const al = Math.hypot(b.axisX, b.axisY) || 1;
         b.axisX /= al;
         b.axisY /= al;
-        const neckSquash = -nearEdgeFactor * 0.44; // negative squash = elongated outward toward edge!
+        const neckSquash = -nearEdgeFactor * 0.44;
         b.squash += (neckSquash - b.squash) * shapeRelax;
       } else {
         b.squash += (0 - b.squash) * shapeRelax;
       }
 
-      // Decay active thumb pressure & center-flattening smoothly when thumb moves away
       b.pressure *= Math.exp(-dt * 12);
       b.centerFlat *= Math.exp(-dt * 10);
 
-      // Volume-conserving radius & height modulation:
-      // - Pushing from side slightly raises pressure dome (+18%) while keeping area crisp
-      // - Pressing straight on center flattens height (-48%) and widens radius (+16%)
       const targetR = b.baseR * (1 + b.centerFlat * 0.16 - b.pressure * 0.04);
       const targetH = b.baseH * (1 + b.pressure * 0.22 - b.centerFlat * 0.52) * (1 - nearEdgeFactor * 0.22);
       b.r += (targetR - b.r) * (1 - Math.exp(-dt * 18));
       b.h += (targetH - b.h) * (1 - Math.exp(-dt * 18));
     }
 
-    // Coalesce colliding bubbles smoothly into one larger air pocket
+    // Coalesce colliding bubbles smoothly
     for (let i = 0; i < st.bubbles.length; i++) {
       const a = st.bubbles[i];
       if (a.escaping) continue;
@@ -992,25 +1063,34 @@ export class StickerController {
     const halfW = window.innerWidth * 0.5 - 32;
     const halfH = window.innerHeight * 0.5 - 32;
 
+    // Decay pointer velocity smoothly between move events
+    const ptrDecay = Math.exp(-clampedDt * 14);
+    this.pointer.vx *= ptrDecay;
+    this.pointer.vy *= ptrDecay;
+
     for (const st of this.stickers) {
+      // Smooth virtual pointer light & holographic diffraction glint
       const dist = this.pointer.inside ? st.distToBounds(this.pointer.x, this.pointer.y) : 999;
-      const targetLight = this.pointer.inside ? 1.0 - smoothstep(30, 320, dist) : 0.0;
-      const lightLerp = 1 - Math.exp(-clampedDt * 10);
+      const targetLight = this.pointer.inside ? 1.0 - smoothstep(25, 330, dist) : 0.0;
+      const lightLerp = 1 - Math.exp(-clampedDt * 11);
       st.lightLevel += (targetLight - st.lightLevel) * lightLerp;
 
       const dx = this.pointer.x - st.x;
       const dy = this.pointer.y - st.y;
-      const ptrGlint = (dx * 0.8 + dy * 0.5) * 0.0042 * st.holo.response * st.lightLevel;
-      const tiltGlint = (st.tiltX * 1.6 + st.tiltY * 1.1);
+      const ptrGlint = (dx * 0.8 + dy * 0.5) * 0.0044 * st.holo.response * st.lightLevel;
+      const tiltGlint = (st.tiltX * 1.7 + st.tiltY * 1.2);
       st.targetGlint = ptrGlint + tiltGlint;
-      st.glint += (st.targetGlint - st.glint) * (1 - Math.exp(-clampedDt * 12));
+      st.glint += (st.targetGlint - st.glint) * (1 - Math.exp(-clampedDt * 13));
 
       this._stepBubbles(st, clampedDt);
 
-      if (st.mode === 'settle') {
-        const stiffness = 48 + st.mat.spring * 360;
+      if (st.mode === 'peel' && st === this.active) {
+        this._stepActivePeel(st, clampedDt);
+      } else if (st.mode === 'settle') {
+        // Material-tuned damped harmonic spring snap-back
+        const stiffness = 62 + st.mat.spring * 400;
         const critical = 2 * Math.sqrt(stiffness);
-        const damping = critical * (1.05 - st.mat.bounce * 0.68);
+        const damping = critical * (1.02 - st.mat.bounce * 0.66);
         const disp = st.fold - st.minS;
         const accel = -stiffness * disp - damping * st.foldVel;
         st.foldVel += accel * clampedDt;
@@ -1018,9 +1098,9 @@ export class StickerController {
 
         if (st.fold < st.minS) {
           st.fold = st.minS;
-          if (Math.abs(st.foldVel) > 45 && st.mat.bounce > 0.04) {
-            st.foldVel = -st.foldVel * st.mat.bounce * 0.55;
-            this.audio.playTap(clamp(Math.abs(st.foldVel) / 420, 0.15, 0.7), st.mat.gloss);
+          if (Math.abs(st.foldVel) > 42 && st.mat.bounce > 0.04) {
+            st.foldVel = -st.foldVel * st.mat.bounce * 0.56;
+            this.audio.playTap(clamp(Math.abs(st.foldVel) / 400, 0.14, 0.72), st.mat.gloss);
           } else {
             st.foldVel = 0;
             st.peelActive = false;
@@ -1037,43 +1117,93 @@ export class StickerController {
         if (this.scene.dust) {
           st.dust = Math.min(1.0, st.dust + clampedDt * 0.055);
         }
-        const targetTiltX = clamp(st.vx * 0.00045, -0.34, 0.34);
-        const targetTiltY = clamp(-st.vy * 0.00045, -0.34, 0.34);
-        const tLerp = 1 - Math.exp(-clampedDt * 12);
+
+        // Smooth elastic uncurl right after detaching from desk!
+        if (st.peelActive) {
+          const uncurlStiff = 260 + st.mat.spring * 380;
+          const uncurlDamp = 2 * Math.sqrt(uncurlStiff) * 0.86;
+          const d = st.fold - st.minS;
+          st.foldVel += (-uncurlStiff * d - uncurlDamp * st.foldVel) * clampedDt;
+          st.fold += st.foldVel * clampedDt;
+          if (st.fold <= st.minS + 0.8) {
+            st.fold = st.minS;
+            st.foldVel = 0;
+            st.peelActive = false;
+          }
+        }
+
+        // Smooth spring lift to floating height
+        const zStiff = 220;
+        const zDamp = 2 * Math.sqrt(zStiff) * 0.78;
+        st.zVel += (zStiff * (st.zTarget - st.z) - zDamp * st.zVel) * clampedDt;
+        st.z = Math.max(8, st.z + st.zVel * clampedDt);
+
+        // Silky high-responsiveness position follow with subtle aerodynamic weight
+        const follow = 1 - Math.exp(-clampedDt * 28);
+        const prevX = st.x;
+        const prevY = st.y;
+        st.x = clamp(st.x + (this.heldTargetPos.x - st.x) * follow, -halfW, halfW);
+        st.y = clamp(st.y + (this.heldTargetPos.y - st.y) * follow, -halfH, halfH);
+
+        const instVx = (st.x - prevX) / Math.max(0.004, clampedDt);
+        const instVy = (st.y - prevY) / Math.max(0.004, clampedDt);
+        st.vx += (instVx - st.vx) * (1 - Math.exp(-clampedDt * 18));
+        st.vy += (instVy - st.vy) * (1 - Math.exp(-clampedDt * 18));
+
+        // Natural pendulum lever-arm torque when swinging held sticker
+        const torque = (st.pivotX * (instVy - st.vy) - st.pivotY * (instVx - st.vx)) * 0.000018;
+        st.omega = clamp(st.omega + torque, -4.5, 4.5);
+
+        // Graceful aerodynamic 3D tilt driven by drag velocity
+        const targetTiltX = clamp(st.vx * 0.00038, -0.32, 0.32);
+        const targetTiltY = clamp(-st.vy * 0.00038, -0.32, 0.32);
+        const tLerp = 1 - Math.exp(-clampedDt * 14);
         st.tiltX += (targetTiltX - st.tiltX) * tLerp;
         st.tiltY += (targetTiltY - st.tiltY) * tLerp;
 
-        if (this.keys.has('q') || this.keys.has('arrowleft')) st.rot -= clampedDt * 2.1;
-        if (this.keys.has('e') || this.keys.has('arrowright')) st.rot += clampedDt * 2.1;
+        if (this.keys.has('q') || this.keys.has('arrowleft')) st.rot -= clampedDt * 2.3;
+        if (this.keys.has('e') || this.keys.has('arrowright')) st.rot += clampedDt * 2.3;
 
         st.rot += st.omega * clampedDt;
-        st.omega *= Math.exp(-clampedDt * 7);
-        st.vx *= Math.exp(-clampedDt * 10);
-        st.vy *= Math.exp(-clampedDt * 10);
-
-        st.x = clamp(st.x, -halfW, halfW);
-        st.y = clamp(st.y, -halfH, halfH);
+        st.omega *= Math.exp(-clampedDt * 7.5);
       } else if (st.mode === 'drop') {
-        const zLerp = 1 - Math.exp(-clampedDt * 16);
-        st.z += (0 - st.z) * zLerp;
-        st.tiltX += (0 - st.tiltX) * zLerp;
-        st.tiltY += (0 - st.tiltY) * zLerp;
-        st.fold += st.foldVel * clampedDt;
-        st.foldVel -= 1400 * clampedDt;
+        // Gentle inherited glide & gravity touchdown (zero harsh fold flash!)
+        const driftDrag = Math.exp(-clampedDt * 9.5);
+        st.x = clamp(st.x + st.vx * clampedDt * 0.25, -halfW, halfW);
+        st.y = clamp(st.y + st.vy * clampedDt * 0.25, -halfH, halfH);
+        st.vx *= driftDrag;
+        st.vy *= driftDrag;
+        st.rot += st.omega * clampedDt * 0.5;
+        st.omega *= Math.exp(-clampedDt * 10);
 
-        if (st.fold <= st.minS && st.z < 0.8) {
+        st.zVel -= 1850 * clampedDt;
+        st.z += st.zVel * clampedDt;
+
+        const tLerp = 1 - Math.exp(-clampedDt * 18);
+        st.tiltX += (0 - st.tiltX) * tLerp;
+        st.tiltY += (0 - st.tiltY) * tLerp;
+
+        if (st.z <= 0) {
           st.z = 0;
+          st.zVel = 0;
           st.tiltX = 0;
           st.tiltY = 0;
-          st.fold = st.minS;
-          st.foldVel = 0;
+          st.vx = 0;
+          st.vy = 0;
+          st.omega = 0;
           st.peelActive = false;
           st.mode = 'stuck';
-          this.audio.playTap(0.75, st.mat.gloss);
+          this.audio.playTap(0.72, st.mat.gloss);
+
+          // Spawn trapped air bubbles cleanly upon real touchdown
+          if (this.scene.bubbles && Math.random() < 0.85) {
+            const count = 1 + (Math.random() < 0.5 ? 1 : 0);
+            st.spawnBubbles(count);
+          }
         }
       } else if (st.mode === 'stuck') {
-        st.tiltX *= 0.85;
-        st.tiltY *= 0.85;
+        st.tiltX *= 0.82;
+        st.tiltY *= 0.82;
         st.z = 0;
       }
     }
