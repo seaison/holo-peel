@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>全息贴纸工坊 — 星钻闪粉 & 镭射金属箔</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <!-- 背胶残留与胶屑底层画布 -->
+  <div class="hs-under" aria-hidden="true">
+    <canvas id="hs-residue" class="hs-layer"></canvas>
+    <canvas id="hs-crumbs" class="hs-layer"></canvas>
+  </div>
+
+  <!-- WebGL2 全息贴纸主画布 -->
+  <canvas id="hs-canvas" class="hs-canvas" aria-label="可撕起交互全息贴纸画布"></canvas>
+
+  <!-- 底部操作提示 -->
+  <main class="hs-main">
+    <p id="hs-hint" class="hint" aria-hidden="true">按住贴纸边缘拖拽撕起 · 放下产生气泡后可像刮膜一样推向边缘排出</p>
+  </main>
+
+  <!-- 精炼暗黑毛玻璃 Studio 控制台 -->
+  <aside id="studio-panel" class="studio-panel" aria-label="贴纸参数控制台"></aside>
+
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>
