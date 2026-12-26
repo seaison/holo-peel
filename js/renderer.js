@@ -64,13 +64,13 @@ void bendSheet(inout vec3 p, inout vec3 n, vec2 dir, float fold, float radius, f
   float t = dot(p.xy, perp);
 
   float zOff = p.z;
-  // Preserve 100% exact in-plane arc length rem (never compress/shrink sticker geometry!)
-  // while preventing prior crease elevation from inverting below z=0 when folded past 90 deg.
+  // Never shift sNew by +zOff*sinT: when zOff > R (crossing creases on tight-radius Foil),
+  // effective cylinder radius (R - zOff) goes negative and flips triangles inside-out!
   float zCarry = isCrease
-    ? zOff * cosT
-    : (zOff * max(0.0, cosT) + abs(zOff) * max(0.0, -cosT) * 0.25);
+    ? zOff
+    : (zOff * max(0.0, cosT) + abs(zOff) * max(0.0, -cosT) * 0.22);
 
-  float sNew = fold - R * sinT - rem * cosA + zOff * sinT * (isCrease ? 1.0 : 0.35);
+  float sNew = fold - R * sinT - rem * cosA;
   float zNew = R * (1.0 - cosT) + rem * sinA + zCarry;
 
   p.xy = dir * sNew + perp * t;
